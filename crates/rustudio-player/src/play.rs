@@ -12839,7 +12839,14 @@ mod character_weld_and_fall_tests {
         tick(&mut game, 10);
         assert_eq!(game.run_luau(Side::Server, r#"
             local character = game:GetService("Players"):GetPlayers()[1].Character
+            _G.fallDiedCount = 0
+            character.Humanoid.Died:Connect(function() _G.fallDiedCount += 1 end)
             character:PivotTo(CFrame.new(0, -600, 0))
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local character = game:GetService("Players").LocalPlayer.Character
+            _G.fallDiedCount = 0
+            character.Humanoid.Died:Connect(function() _G.fallDiedCount += 1 end)
         "#), None);
         tick(&mut game, 10);
         assert_eq!(game.run_luau(Side::Server, r#"
@@ -12850,6 +12857,19 @@ mod character_weld_and_fall_tests {
         "#), None);
         tick(&mut game, 10);
         assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            assert(_G.fallDiedCount == 1, "server Died count=" .. tostring(_G.fallDiedCount))
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            assert(_G.fallDiedCount == 1, "client Died count=" .. tostring(_G.fallDiedCount))
+        "#), None);
+        tick(&mut game, 10);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            assert(_G.fallDiedCount == 1, "server Died fired more than once")
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            assert(_G.fallDiedCount == 1, "client Died fired more than once")
+        "#), None);
     }
 
     /// Studio (measured in Play): a part below FallenPartsDestroyHeight goes
