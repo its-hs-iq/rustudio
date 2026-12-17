@@ -795,6 +795,7 @@ impl Game {
             matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
                 || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
+        let server_only = !s.character_server_owned(doc) && joints && Self::server_only_anchor(doc, s, root);
         if !s.character_server_owned(doc) {
             if let Some(peer_anc) = s
                 .client
@@ -803,15 +804,34 @@ impl Game {
                 .and_then(|w| w.play_peer.as_deref())
                 .and_then(|p| p.root_anchored)
             {
-                return peer_anc || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root));
+                return peer_anc
+                    || server_only
+                    || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root));
             }
         }
         match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.character_server_owned(doc)) {
             Some((c, cd)) => {
-                anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
+                anchored(cd, c)
+                    || server_only
+                    || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
             }
             None => anchored(doc, root),
         }
+    }
+
+    /// Whether the server's joint graph grounds `root` through an Anchored
+    /// part the owning client has no copy of (its parent is never replicated,
+    /// e.g. a `Camera`): the client cannot see the anchor, so the server's own
+    /// anchored assembly must hold the character instead of following the
+    /// client's unanchored copy (issue #209).
+    fn server_only_anchor(doc: &Document, s: &PlaySession, root: Ref) -> bool {
+        let Some(cd) = s.other_doc.as_ref() else { return false };
+        rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| {
+            g.assembly(root).into_iter().any(|p| {
+                matches!(doc.prop(p, "Anchored"), Some(Variant::Bool(true)))
+                    && s.map.s2c.get(&p).is_none_or(|c| !cd.exists(*c))
+            })
+        })
     }
 
     /// Parts of the player's character that its client has joined into an
@@ -2505,6 +2525,64 @@ mod anchored_root_tests {
         tick(&mut game, 15);
         assert_eq!(
             game.run_luau(Side::Client, "local a = _G.unanch; assert(a.root.Position.Y < a.y1 - 3, 'held at ' .. a.root.Position.Y .. ' from ' .. a.y1)"),
+            None
+        );
+    }
+
+    /// Issue #209: an Anchored part welded to the player's root under a
+    /// server-only `Camera` (which never replicates) is the assembly root; the
+    /// server holds the character and the anchor in place instead of falling
+    /// with the owning client's copy, and the Camera stays off the client.
+    #[test]
+    fn server_only_camera_anchor_holds_the_character() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+                local ch = plr.Character
+                local root = ch.HumanoidRootPart
+                local h = ch.Humanoid
+                local holder = Instance.new("Camera", root)
+                local pin = Instance.new("Part")
+                pin.Anchored = true
+                pin.CanCollide = false
+                pin.CFrame = root.CFrame
+                pin.Parent = holder
+                local weld = Instance.new("Weld", holder)
+                weld.Part0, weld.Part1 = pin, root
+                _G.camAnchor = { pin = pin, root = root, h = h, y = root.Position.Y }
+            "#),
+            None
+        );
+        tick(&mut game, 180);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local a = _G.camAnchor
+                assert(a.root.AssemblyRootPart == a.pin, "pin should be the assembly root")
+                assert(math.abs(a.pin.Position.Y - a.y) < 1e-2,
+                    string.format("pin moved %.3f -> %.3f", a.y, a.pin.Position.Y))
+                assert(math.abs(a.root.Position.Y - a.y) < 1e-2,
+                    string.format("root moved %.3f -> %.3f", a.y, a.root.Position.Y))
+                assert(a.h.Health == 100, "health " .. tostring(a.h.Health))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                for _, d in ipairs(game:GetDescendants()) do
+                    assert(not (d:IsA("Camera") and d.Parent == root), "server Camera replicated to the client")
+                end
+            "#),
             None
         );
     }
